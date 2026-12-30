@@ -2,7 +2,77 @@ import AVFoundation
 import Foundation
 import Speech
 
+enum AppleRecordingTranscription {
+    // Keep each legacy Speech request below its documented one-minute limit.
+    static func transcribe(
+        _ url: URL,
+        recognize: (URL) async throws -> [CallTranscriptionService.TranscriptSegment]
+    ) async throws -> [CallTranscriptionService.TranscriptSegment] {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let format = file.processingFormat
+        let capacity = AVAudioFrameCount(format.sampleRate * 50)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity),
+              let scratch = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8192) else {
+            throw CallTranscriptionService.RecognitionFailure.unreadableRecording
+        }
+        var result: [CallTranscriptionService.TranscriptSegment] = []
+        while file.framePosition < file.length {
+            try Task.checkCancellation()
+            let offset = Double(file.framePosition) / format.sampleRate
+            buffer.frameLength = 0
+            while buffer.frameLength < capacity && file.framePosition < file.length {
+                try file.read(into: scratch, frameCount: min(scratch.frameCapacity, capacity - buffer.frameLength))
+                guard scratch.frameLength > 0 else {
+                    throw CallTranscriptionService.RecognitionFailure.unreadableRecording
+                }
+                for channel in 0..<Int(format.channelCount) {
+                    buffer.floatChannelData![channel].advanced(by: Int(buffer.frameLength))
+                        .update(from: scratch.floatChannelData![channel], count: Int(scratch.frameLength))
+                }
+                buffer.frameLength += scratch.frameLength
+            }
+            // Digital silence needs no recognition; preserve the original timeline.
+            if let channels = buffer.floatChannelData,
+               (0..<Int(format.channelCount)).allSatisfy({ channel in
+                   (0..<Int(buffer.frameLength)).allSatisfy { channels[channel][$0] == 0 }
+               }) { continue }
+            let chunk = directory.appendingPathComponent("chunk.wav")
+            do {
+                let output = try AVAudioFile(forWriting: chunk, settings: format.settings)
+                try output.write(from: buffer)
+            }
+            let segments = try await recognize(chunk)
+            result += segments.map {
+                .init(speaker: $0.speaker, timestamp: offset + $0.timestamp, duration: $0.duration, text: $0.text)
+            }
+            try FileManager.default.removeItem(at: chunk)
+        }
+        return result
+    }
+}
+
 final class CallTranscriptionService: @unchecked Sendable {
+    enum RecognitionFailure: LocalizedError {
+        case disabled, unreadableRecording, notAuthorized, unavailable, onDeviceUnavailable, timedOut
+        case recognition(domain: String, code: Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .disabled: return "Transkription ist deaktiviert."
+            case .unreadableRecording: return "Die Audiospur fehlt oder ist nicht lesbar."
+            case .notAuthorized: return "Spracherkennung ist nicht freigegeben. Bitte Berechtigungen in den Einstellungen prüfen."
+            case .unavailable: return "Die deutsche Apple-Spracherkennung ist derzeit nicht verfügbar."
+            case .onDeviceUnavailable: return "Lokale deutsche Spracherkennung ist auf diesem Mac nicht verfügbar. Es wird kein Audio an Apple gesendet."
+            case .timedOut: return "Die lokale Spracherkennung hat nach 180 Sekunden kein endgültiges Ergebnis geliefert."
+            case let .recognition(domain, code):
+                return "Spracherkennung abgebrochen (\(domain), Code \(code))."
+            }
+        }
+    }
+
     enum TranscriptSpeaker: String {
         case local
         case remote
@@ -103,8 +173,8 @@ final class CallTranscriptionService: @unchecked Sendable {
     }
 
     func transcribeIfNeeded(fileURL: URL, enabled: Bool, completion: @escaping (String?) -> Void) {
-        transcribeSegmentsIfNeeded(fileURL: fileURL, speaker: .remote, enabled: enabled) { segments in
-            let text = segments?
+        transcribeSegmentsIfNeeded(fileURL: fileURL, speaker: .remote, enabled: enabled) { result in
+            let text = (try? result.get())?
                 .map(\.text)
                 .joined(separator: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -116,38 +186,35 @@ final class CallTranscriptionService: @unchecked Sendable {
         fileURL: URL,
         speaker: TranscriptSpeaker,
         enabled: Bool,
-        completion: @escaping ([TranscriptSegment]?) -> Void
+        completion: @escaping (Result<[TranscriptSegment], RecognitionFailure>) -> Void
     ) {
         guard enabled else {
-            completion(nil)
+            completion(.failure(.disabled))
             return
         }
 
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            completion(nil)
+            completion(.failure(.unreadableRecording))
             return
         }
 
         guard isPlayableRecording(fileURL) else {
-            completion(nil)
+            completion(.failure(.unreadableRecording))
             return
         }
 
-        let proceed: () -> Void = { [weak self, directoryURL] in
-            guard let self else {
-                completion(nil)
-                return
-            }
-
+        let proceed: () -> Void = {
             let taskKey = fileURL.path
-            let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "de_DE")) ?? SFSpeechRecognizer()
-            guard let recognizer else {
-                completion(nil)
+            guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "de_DE")), recognizer.isAvailable else {
+                completion(.failure(.unavailable))
+                return
+            }
+            guard recognizer.supportsOnDeviceRecognition else {
+                completion(.failure(.onDeviceUnavailable))
                 return
             }
 
-            let request = SFSpeechURLRecognitionRequest(url: fileURL)
-            request.shouldReportPartialResults = true
+            let request = Self.recognitionRequest(for: fileURL)
             self.activeRecognizers[taskKey] = recognizer
 
             var didComplete = false
@@ -160,7 +227,7 @@ final class CallTranscriptionService: @unchecked Sendable {
                 self.activeTasks.removeValue(forKey: taskKey)
                 self.activeRecognizers.removeValue(forKey: taskKey)
                 self.timeoutWorkItems.removeValue(forKey: taskKey)
-                completion(nil)
+                completion(.failure(.timedOut))
             }
             self.timeoutWorkItems[taskKey] = timeoutWorkItem
             DispatchQueue.main.asyncAfter(deadline: .now() + 180, execute: timeoutWorkItem)
@@ -177,31 +244,46 @@ final class CallTranscriptionService: @unchecked Sendable {
                         self.activeTasks.removeValue(forKey: taskKey)
                         self.activeRecognizers.removeValue(forKey: taskKey)
                         let finalSegments = Self.convertSegments(result.bestTranscription.segments, speaker: speaker)
-                        completion(finalSegments)
+                        completion(.success(finalSegments))
                         return
                     }
 
-                    if error != nil {
+                    if let error = error as NSError? {
                         didComplete = true
                         self.timeoutWorkItems[taskKey]?.cancel()
                         self.timeoutWorkItems.removeValue(forKey: taskKey)
                         self.activeTasks.removeValue(forKey: taskKey)
                         self.activeRecognizers.removeValue(forKey: taskKey)
-                        completion(nil)
+                        // Preserve diagnostic codes, not userInfo or file paths from system errors.
+                        completion(Self.recognitionErrorResult(error))
                     }
                 }
             }
             self.activeTasks[taskKey]?.cancel()
             self.activeTasks[taskKey] = task
-            _ = directoryURL
         }
 
         // Consent is requested by the shared assistant before transcription starts.
         guard authorizationStatus == .authorized else {
-            completion(nil)
+            completion(.failure(.notAuthorized))
             return
         }
         proceed()
+    }
+
+    static func recognitionRequest(for fileURL: URL) -> SFSpeechURLRecognitionRequest {
+        let request = SFSpeechURLRecognitionRequest(url: fileURL)
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = false
+        return request
+    }
+
+    static func recognitionErrorResult(_ error: NSError) -> Result<[TranscriptSegment], RecognitionFailure> {
+        // Apple reports an empty recognition via an error, including for background noise.
+        if error.domain == "kAFAssistantErrorDomain", error.code == 1110 {
+            return .success([])
+        }
+        return .failure(.recognition(domain: error.domain, code: error.code))
     }
 
     func mergeTranscript(local: String?, remote: String?) -> String? {
@@ -213,39 +295,25 @@ final class CallTranscriptionService: @unchecked Sendable {
         return localText?.isEmpty == false ? localText : nil
     }
 
-    func mergeSegments(local: [TranscriptSegment], remote: [TranscriptSegment]) -> String? {
-        let remoteSegments = remote
-            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .sorted { $0.timestamp < $1.timestamp }
-        let remoteText = renderSegmentsWithPauseMarkers(remoteSegments)
-        if !remoteText.isEmpty {
-            return remoteText
-        }
-
-        let localSegments = local
-            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .sorted { $0.timestamp < $1.timestamp }
-        let localText = renderSegmentsWithPauseMarkers(localSegments)
-        return localText.isEmpty ? nil : localText
-    }
-
-    private func renderSegmentsWithPauseMarkers(_ segments: [TranscriptSegment]) -> String {
-        guard let first = segments.first else { return "" }
-
-        let pauseThreshold: TimeInterval = 1.2
-        var parts: [String] = [first.text]
-        var previousEnd = first.timestamp + max(first.duration, 0.12)
-
-        for segment in segments.dropFirst() {
-            let currentStart = segment.timestamp
-            if currentStart - previousEnd >= pauseThreshold {
-                parts.append("{PAUSE}")
+    static func mergeSegments(local: [TranscriptSegment], remote: [TranscriptSegment]) -> String? {
+        let segments = (local + remote).filter {
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.enumerated().sorted {
+            if $0.element.timestamp == $1.element.timestamp { return $0.offset < $1.offset }
+            return $0.element.timestamp < $1.element.timestamp
+        }.map(\.element)
+        guard !segments.isEmpty else { return nil }
+        var lines: [String] = []
+        var speaker: TranscriptSpeaker?
+        for segment in segments {
+            if speaker == segment.speaker {
+                lines[lines.count - 1] += " " + segment.text
+            } else {
+                lines.append("\(segment.speaker.title): \(segment.text)")
+                speaker = segment.speaker
             }
-            parts.append(segment.text)
-            previousEnd = segment.timestamp + max(segment.duration, 0.12)
         }
-
-        return parts.joined(separator: " ").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        return lines.joined(separator: "\n")
     }
 
     func cleanupRecordingArtifacts(rawFileURLs: [URL?], preparedFileURLs: [URL?]) {

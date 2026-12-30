@@ -324,6 +324,11 @@ int32_t sp_pjsip_hold(int32_t call_id) {
     return pjsua_call_set_hold((pjsua_call_id)call_id, NULL);
 }
 
+int32_t sp_pjsip_unhold(int32_t call_id) {
+    sipphone_pj_register_thread_if_needed("sipphone");
+    return pjsua_call_reinvite((pjsua_call_id)call_id, PJSUA_CALL_UNHOLD, NULL);
+}
+
 int32_t sp_pjsip_transfer_replaces(int32_t call_id, int32_t other_call_id) {
     sipphone_pj_register_thread_if_needed("sipphone");
     return pjsua_call_xfer_replaces((pjsua_call_id)call_id, (pjsua_call_id)other_call_id, 0, NULL);
@@ -381,6 +386,23 @@ int32_t sp_pjsip_attach_audio(int32_t call_id) {
     pjsua_conf_adjust_tx_level(slot, 1.0f);
     pjsua_conf_adjust_rx_level(capture_port, 1.0f);
     return PJ_SUCCESS;
+}
+
+int32_t sp_pjsip_detach_audio(int32_t call_id) {
+    pjsua_conf_port_id slot;
+    pj_status_t status;
+
+    sipphone_pj_register_thread_if_needed("sipphone");
+    slot = pjsua_call_get_conf_port((pjsua_call_id)call_id);
+    if (slot == PJSUA_INVALID_ID) {
+        return PJ_EINVAL;
+    }
+
+    status = pjsua_conf_disconnect(sp_capture_conf_port(), slot);
+    if (status != PJ_SUCCESS) {
+        return status;
+    }
+    return pjsua_conf_disconnect(slot, 0);
 }
 
 int32_t sp_pjsip_set_microphone_muted(int32_t muted) {
@@ -445,20 +467,16 @@ static int32_t sp_pjsip_start_port_recording(pjsua_conf_port_id source_port, con
     return PJ_SUCCESS;
 }
 
-int32_t sp_pjsip_start_call_remote_recording(int32_t call_id, const char *path, int32_t *recorder_id) {
+static pjsua_conf_port_id sp_recording_remote_port(int32_t call_id) {
     pjsua_call_info call_info;
     pjsua_conf_port_id call_slot = PJSUA_INVALID_ID;
     pj_status_t status;
     unsigned mi;
 
-    if (path == NULL || recorder_id == NULL) {
-        return PJ_EINVAL;
-    }
-
     sipphone_pj_register_thread_if_needed("sipphone");
     status = pjsua_call_get_info((pjsua_call_id)call_id, &call_info);
     if (status != PJ_SUCCESS) {
-        return status;
+        return PJSUA_INVALID_ID;
     }
 
     for (mi = 0; mi < call_info.media_cnt; ++mi) {
@@ -470,11 +488,57 @@ int32_t sp_pjsip_start_call_remote_recording(int32_t call_id, const char *path, 
         }
     }
 
-    if (call_slot == PJSUA_INVALID_ID) {
-        return PJ_EINVAL;
-    }
+    return call_slot;
+}
 
-    return sp_pjsip_start_port_recording(call_slot, path, recorder_id);
+int32_t sp_pjsip_start_call_remote_recording(int32_t call_id, const char *path, int32_t *recorder_id) {
+    return sp_pjsip_start_port_recording(sp_recording_remote_port(call_id), path, recorder_id);
+}
+
+/* Makes source the only input of the recorder; PJSUA_INVALID_ID leaves it without input. */
+static pj_status_t sp_reconnect_recorder(pjsua_conf_port_id source, int32_t recorder_id) {
+    pjsua_conf_port_id sink = pjsua_recorder_get_conf_port(recorder_id);
+    pjsua_conf_port_id ports[PJSUA_MAX_CONF_PORTS];
+    unsigned count = PJ_ARRAY_SIZE(ports), i, j;
+    pj_status_t status;
+    pj_bool_t connected = PJ_FALSE;
+    if (sink == PJSUA_INVALID_ID) return PJ_EINVAL;
+    status = pjsua_enum_conf_ports(ports, &count);
+    if (status != PJ_SUCCESS) return status;
+    for (i = 0; i < count; ++i) {
+        pjsua_conf_port_info info;
+        status = pjsua_conf_get_port_info(ports[i], &info);
+        if (status != PJ_SUCCESS) return status;
+        for (j = 0; j < info.listener_cnt; ++j) {
+            if (info.listeners[j] != sink) continue;
+            if (ports[i] == source) {
+                connected = PJ_TRUE;
+            } else {
+                status = pjsua_conf_disconnect(ports[i], sink);
+                if (status != PJ_SUCCESS) return status;
+            }
+        }
+    }
+    return connected || source == PJSUA_INVALID_ID ? PJ_SUCCESS : pjsua_conf_connect(source, sink);
+}
+
+int32_t sp_pjsip_refresh_call_recording(int32_t call_id, int32_t local_id, int32_t remote_id) {
+    pjsua_conf_port_id remote_port;
+    pj_status_t status;
+    sipphone_pj_register_thread_if_needed("sipphone");
+    status = sp_reconnect_recorder(sp_capture_conf_port(), local_id);
+    if (status != PJ_SUCCESS) return status;
+    remote_port = sp_recording_remote_port(call_id);
+    if (remote_port == PJSUA_INVALID_ID) return PJ_EINVAL;
+    return sp_reconnect_recorder(remote_port, remote_id);
+}
+
+int32_t sp_pjsip_pause_call_recording(int32_t local_id, int32_t remote_id) {
+    pj_status_t status;
+    sipphone_pj_register_thread_if_needed("sipphone");
+    status = sp_reconnect_recorder(PJSUA_INVALID_ID, local_id);
+    if (status != PJ_SUCCESS) return status;
+    return sp_reconnect_recorder(PJSUA_INVALID_ID, remote_id);
 }
 
 int32_t sp_pjsip_start_call_local_recording(int32_t call_id, const char *path, int32_t *recorder_id) {
@@ -698,6 +762,11 @@ uint32_t sp_pjsip_enum_audio_devices(sp_audio_device_info *info, uint32_t capaci
     }
 
     return count;
+}
+
+int32_t sp_pjsip_refresh_audio_devices(void) {
+    sipphone_pj_register_thread_if_needed("sipphone");
+    return pjmedia_aud_dev_refresh();
 }
 
 int32_t sp_pjsip_status_text(int32_t status, char *buffer, uint32_t capacity) {

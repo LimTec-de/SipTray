@@ -23,7 +23,122 @@ struct TranscriptionTests {
         await tests.testIncompleteGeminiResponseFails()
         try await tests.testModelSelection()
         try tests.testConversationMixPreservesBothSidesAndSilence()
-        print("10 transcription checks passed (no network requests).")
+        tests.testAppleRecognitionConfigurationAndErrors()
+        tests.testAppleMergeKeepsBothSpeakers()
+        try tests.testProcessingErrorPersistence()
+        try tests.testAppleNoSpeechIsNotSystemFailure()
+        try await tests.testAppleLongRecordingChunks()
+        print("15 transcription checks passed (no network requests).")
+    }
+    func testProcessingErrorPersistence() throws {
+        var record = CallRecord(displayName: "Test", number: "100", direction: .outgoing)
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        XCTAssertNil(try decoder.decode(CallRecord.self, from: encoder.encode(record)).processingError)
+        record.processingError = "Testfehler"
+        XCTAssertEqual(try decoder.decode(CallRecord.self, from: encoder.encode(record)).processingError, "Testfehler")
+        record.processingError = nil
+        XCTAssertNil(try decoder.decode(CallRecord.self, from: encoder.encode(record)).processingError)
+    }
+    func testAppleNoSpeechIsNotSystemFailure() throws {
+        let empty = try CallTranscriptionService.recognitionErrorResult(
+            NSError(domain: "kAFAssistantErrorDomain", code: 1110)).get()
+        XCTAssertTrue(empty.isEmpty)
+        for error in [NSError(domain: "kAFAssistantErrorDomain", code: 1101),
+                      NSError(domain: "OtherDomain", code: 1110)] {
+            switch CallTranscriptionService.recognitionErrorResult(error) {
+            case .success: XCTFail("Only Apple's documented no-speech result is empty")
+            case .failure: break
+            }
+        }
+        XCTAssertEqual(CallTranscriptionService.mergeSegments(local: empty, remote: [
+            .init(speaker: .remote, timestamp: 1, duration: 1, text: "Hallo")
+        ]), "Gegenseite: Hallo")
+        XCTAssertNil(CallTranscriptionService.mergeSegments(local: empty, remote: empty))
+    }
+    func testAppleMergeKeepsBothSpeakers() {
+        typealias Segment = CallTranscriptionService.TranscriptSegment
+        let local = [Segment(speaker: .local, timestamp: 3, duration: 1, text: "Antwort"),
+                     Segment(speaker: .local, timestamp: 0, duration: 1, text: "Hallo")]
+        let remote = [Segment(speaker: .remote, timestamp: 2, duration: 1, text: "Frage")]
+        XCTAssertEqual(CallTranscriptionService.mergeSegments(local: local, remote: remote), "Du: Hallo\nGegenseite: Frage\nDu: Antwort")
+        XCTAssertNil(CallTranscriptionService.mergeSegments(local: [], remote: []))
+    }
+
+    func testAppleLongRecordingChunks() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("fixture.wav")
+        let format = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 960000)!
+        buffer.frameLength = buffer.frameCapacity
+        for i in 0..<Int(buffer.frameLength) {
+            buffer.floatChannelData![0][i] = (400000..<800000).contains(i) ? 0 : 0.1
+        }
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            try file.write(from: buffer)
+        }
+        var durations: [Double] = []
+        var temporaryURLs: [URL] = []
+        let segments = try await AppleRecordingTranscription.transcribe(url) { chunk in
+            temporaryURLs.append(chunk)
+            let file = try AVAudioFile(forReading: chunk)
+            durations.append(Double(file.length) / file.processingFormat.sampleRate)
+            return [.init(speaker: .local, timestamp: 1, duration: 1, text: "Test")]
+        }
+        XCTAssertEqual(durations, [50, 20])
+        XCTAssertEqual(segments.map(\.timestamp), [1, 101])
+        var requests = 0
+        let afterNoSpeech = try await AppleRecordingTranscription.transcribe(url) { _ in
+            requests += 1
+            if requests == 1 {
+                return try CallTranscriptionService.recognitionErrorResult(
+                    NSError(domain: "kAFAssistantErrorDomain", code: 1110)).get()
+            }
+            return [.init(speaker: .local, timestamp: 1, duration: 1, text: "Später")]
+        }
+        XCTAssertEqual(requests, 2)
+        XCTAssertEqual(afterNoSpeech.map(\.timestamp), [101])
+        XCTAssertTrue(temporaryURLs.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        var failedChunk: URL?
+        do {
+            _ = try await AppleRecordingTranscription.transcribe(url) { chunk in
+                failedChunk = chunk
+                throw CallTranscriptionService.RecognitionFailure.timedOut
+            }
+            XCTFail("Recognition failure must propagate")
+        } catch CallTranscriptionService.RecognitionFailure.timedOut {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: failedChunk!.path))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        try ConversationAudio.validateTracks(local: url, remote: url)
+        let shortURL = dir.appendingPathComponent("short.wav")
+        do {
+            buffer.frameLength = 800
+            let short = try AVAudioFile(forWriting: shortURL, settings: format.settings)
+            try short.write(from: buffer)
+        }
+        do {
+            try ConversationAudio.validateTracks(local: url, remote: shortURL)
+            XCTFail("Truncated remote track must fail before transcription")
+        } catch let error as TranscriptionFailure {
+            XCTAssertTrue(error.localizedDescription.contains("unvollständig"))
+        }
+    }
+    func testAppleRecognitionConfigurationAndErrors() {
+        let request = CallTranscriptionService.recognitionRequest(for: URL(fileURLWithPath: "/nonexistent/fixture.wav"))
+        XCTAssertTrue(request.requiresOnDeviceRecognition)
+        XCTAssertFalse(request.shouldReportPartialResults)
+        typealias Failure = CallTranscriptionService.RecognitionFailure
+        let failure = Failure.recognition(domain: "FixtureSpeechDomain", code: 42).localizedDescription
+        XCTAssertTrue(failure.contains("FixtureSpeechDomain"))
+        XCTAssertTrue(failure.contains("42"))
+        XCTAssertFalse(failure.contains("180"))
+        XCTAssertTrue(Failure.timedOut.localizedDescription.contains("180 Sekunden"))
+        XCTAssertTrue(Failure.notAuthorized.localizedDescription.contains("nicht freigegeben"))
+        XCTAssertTrue(Failure.onDeviceUnavailable.localizedDescription.contains("kein Audio"))
     }
     func testEnvAssignments() {
         let contents = """

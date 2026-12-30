@@ -30,11 +30,11 @@ let package = Package(
             publicHeadersPath: "include",
             cSettings: [
                 .unsafeFlags([
-                    "-I", "Vendor/pjproject/pjsip/include",
-                    "-I", "Vendor/pjproject/pjlib/include",
-                    "-I", "Vendor/pjproject/pjlib-util/include",
-                    "-I", "Vendor/pjproject/pjnath/include",
-                    "-I", "Vendor/pjproject/pjmedia/include"
+                    "-I", "\(rootPath)/Vendor/pjproject/pjsip/include",
+                    "-I", "\(rootPath)/Vendor/pjproject/pjlib/include",
+                    "-I", "\(rootPath)/Vendor/pjproject/pjlib-util/include",
+                    "-I", "\(rootPath)/Vendor/pjproject/pjnath/include",
+                    "-I", "\(rootPath)/Vendor/pjproject/pjmedia/include"
                 ])
             ]
         ),

@@ -10,12 +10,16 @@ private func transcribePreparedSegmentsBackground(
     speaker: CallTranscriptionService.TranscriptSpeaker,
     enabled: Bool,
     service: CallTranscriptionService
-) async -> [CallTranscriptionService.TranscriptSegment]? {
-    guard let fileURL else { return nil }
-    return await withCheckedContinuation { continuation in
+) async throws -> [CallTranscriptionService.TranscriptSegment] {
+    guard let fileURL else { throw CallTranscriptionService.RecognitionFailure.unreadableRecording }
+    return try await withCheckedThrowingContinuation { continuation in
         DispatchQueue.main.async {
-            service.transcribeSegmentsIfNeeded(fileURL: fileURL, speaker: speaker, enabled: enabled) { segments in
-                continuation.resume(returning: segments)
+            service.transcribeSegmentsIfNeeded(fileURL: fileURL, speaker: speaker, enabled: enabled) { result in
+                switch result {
+                case .success(let segments): continuation.resume(returning: segments)
+                case .failure(let error):
+                    continuation.resume(throwing: TranscriptionFailure(message: "\(speaker.title): \(error.localizedDescription)"))
+                }
             }
         }
     }
@@ -25,9 +29,11 @@ private func transcribePreparedSegmentsBackground(
 final class AppState: ObservableObject {
     @Published var transcriptionStatus = ""
     @Published var settingsStorageError = ""
+    @Published var audioRoutingError: String?
+    @Published var callError: String?
     @Published var homeEnvKeyNames: Set<String> = []
-    private var transcriptionJobs: Set<UUID> = []
-    private var minutesJobs: Set<UUID> = []
+    @Published private(set) var transcriptionJobs: Set<UUID> = []
+    @Published private(set) var minutesJobs: Set<UUID> = []
     private var isRecoveringTranscriptions = false
     @Published var dialedNumber = ""
     @Published var favorites: [Contact]
@@ -69,6 +75,8 @@ final class AppState: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
     private var hasStartedServices = false
     private var callRecordIDsByActiveCallID: [UUID: UUID] = [:]
+    /// The two calls behind `activeCall` while it shows a conference, otherwise empty.
+    private var conferenceMembers: [ActiveCall] = []
     private var pjsipLevelTask: Task<Void, Never>?
     private var audioDeviceMonitorTask: Task<Void, Never>?
 
@@ -148,23 +156,42 @@ final class AppState: ObservableObject {
         dialedNumber = Self.normalizedDialText(value)
     }
 
+    /// Dials the entered number, holding the current call if there is one.
     func placeCall() {
         let trimmed = dialedNumber.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let rewritten = applyNumberRewrite(trimmed)
-        guard let newCall = sipService.placeCall(to: rewritten) else { return }
+        addCall(direction: .outgoing) { sipService.placeCall(to: applyNumberRewrite(trimmed)) }
+    }
+
+    /// Keeps every call reachable in the UI: a second call becomes the consultation call, a third is refused.
+    @discardableResult
+    private func addCall(direction: CallRecord.Direction, connect: () -> ActiveCall?) -> Bool {
+        callError = nil
+        guard consultationCall == nil, conferenceMembers.isEmpty else {
+            callError = "Es laufen bereits zwei Gespräche. Zuerst eines beenden."
+            return false
+        }
+        if let activeCall {
+            guard sipService.hold(call: activeCall) else { return false }
+        }
+        guard let newCall = connect() else {
+            if let activeCall { sipService.resume(call: activeCall) }
+            return false
+        }
         resetSessionAudioLevels()
-        activeCall = newCall
-        consultationCall = nil
-        let record = recentCallRecord(displayName: newCall.displayName, number: newCall.number, direction: .outgoing)
-        recentCalls.insert(
-            record,
-            at: 0
-        )
+        if activeCall == nil {
+            activeCall = newCall
+        } else {
+            activeCall?.state = .onHold
+            consultationCall = newCall
+        }
+        let record = recentCallRecord(displayName: newCall.displayName, number: newCall.number, direction: direction)
+        recentCalls.insert(record, at: 0)
         callRecordIDsByActiveCallID[newCall.id] = record.id
         sipService.associateRecordingRecord(record.id, with: newCall.id)
         refreshPJSIPMeterPolling()
-        clearDialedNumber()
+        if direction == .outgoing { clearDialedNumber() }
+        return true
     }
 
     func call(contact: Contact) {
@@ -224,9 +251,10 @@ final class AppState: ObservableObject {
         }
     }
 
-    func updateSIPSettings(_ update: (inout SIPSettings) -> Void) {
-        update(&settings.sip)
-        sipService.configure(settings: settings.sip)
+    func applySIPSettings(_ sip: SIPSettings) {
+        guard settings.sip != sip else { return }
+        settings.sip = sip
+        sipService.configure(settings: sip)
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -277,6 +305,7 @@ final class AppState: ObservableObject {
               let record = recentCalls.first(where: { $0.id == recordID }),
               let transcript = record.transcription, !transcript.isEmpty else { return }
         minutesJobs.insert(recordID)
+        setProcessingError(nil, for: recordID)
         defer { minutesJobs.remove(recordID) }
         let provider = settings.minutesProvider ?? selectedTranscriptionProvider
         let model = provider == .openai ? settings.openAIMinutesModel : settings.geminiMinutesModel
@@ -302,6 +331,7 @@ final class AppState: ObservableObject {
             recentCalls[index].minutesModel = "\(provider.title) / \(model)"
             status("KI-Protokoll erstellt. Inhalt bitte anhand des Transkripts prüfen.")
         } catch {
+            setProcessingError(error.localizedDescription, for: recordID)
             status("Protokoll fehlgeschlagen: \(error.localizedDescription) Das Transkript bleibt erhalten.")
         }
     }
@@ -427,9 +457,10 @@ final class AppState: ObservableObject {
             discovered: mergeDeviceCatalog(existing: devicesByKind, discovered: discovered),
             existing: devicesByKind
         )
-        guard merged != devicesByKind else { return }
-        devicesByKind = merged
-        rememberKnownAudioDeviceNames()
+        if merged != devicesByKind {
+            devicesByKind = merged
+            rememberKnownAudioDeviceNames()
+        }
         updateAudioConfiguration()
     }
 
@@ -448,75 +479,7 @@ final class AppState: ObservableObject {
         existing: [AudioRouteKind: [HostAudioDevice]],
         discovered: [AudioRouteKind: [HostAudioDevice]]
     ) -> [AudioRouteKind: [HostAudioDevice]] {
-        var merged: [AudioRouteKind: [HostAudioDevice]] = [:]
-
-        for kind in AudioRouteKind.allCases {
-            let current = existing[kind, default: []]
-            let latest = discovered[kind, default: []]
-            let latestByID = Dictionary(uniqueKeysWithValues: latest.map { ($0.id, $0) })
-            var unmatchedLatest = latest.filter { $0.id != AudioDeviceService.systemDefaultID }
-            var combined: [HostAudioDevice] = []
-            var seenIDs = Set<String>()
-
-            for device in current {
-                if let updated = latestByID[device.id] {
-                    combined.append(updated)
-                } else if device.id == AudioDeviceService.systemDefaultID {
-                    combined.append(device)
-                } else if let matchedIndex = unmatchedLatest.firstIndex(where: { candidate in
-                    canRestoreExistingAudioDevice(existing: device, discovered: candidate)
-                }) {
-                    let matched = unmatchedLatest.remove(at: matchedIndex)
-                    combined.append(
-                        HostAudioDevice(
-                            id: device.id,
-                            coreAudioID: matched.coreAudioID,
-                            name: matched.name,
-                            isOnline: matched.isOnline,
-                            kind: device.kind
-                        )
-                    )
-                } else {
-                    combined.append(
-                        HostAudioDevice(
-                            id: device.id,
-                            coreAudioID: 0,
-                            name: device.name,
-                            isOnline: false,
-                            kind: device.kind
-                        )
-                    )
-                }
-                seenIDs.insert(device.id)
-            }
-
-            for device in latest where !seenIDs.contains(device.id) && unmatchedLatest.contains(where: { $0.id == device.id }) {
-                combined.append(device)
-            }
-
-            let defaultDevice = combined.first(where: { $0.id == AudioDeviceService.systemDefaultID })
-            let others = combined
-                .filter { $0.id != AudioDeviceService.systemDefaultID }
-                .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-            merged[kind] = (defaultDevice.map { [$0] } ?? []) + others
-        }
-
-        return merged
-    }
-
-    private func canRestoreExistingAudioDevice(existing: HostAudioDevice, discovered: HostAudioDevice) -> Bool {
-        guard existing.kind == discovered.kind else { return false }
-        guard existing.id != AudioDeviceService.systemDefaultID else { return false }
-        guard discovered.id != AudioDeviceService.systemDefaultID else { return false }
-        guard existing.id != discovered.id else { return false }
-        guard !existing.isOnline else { return false }
-        return normalizedAudioDeviceMatchKey(existing.name) == normalizedAudioDeviceMatchKey(discovered.name)
-    }
-
-    private func normalizedAudioDeviceMatchKey(_ name: String) -> String {
-        name
-            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        audioDeviceService.mergeDeviceCatalog(existing: existing, discovered: discovered)
     }
 
     private func ensureConfiguredDevicesPresent(
@@ -692,18 +655,7 @@ final class AppState: ObservableObject {
 
     func acceptIncomingCall() {
         guard let incomingCall else { return }
-        guard let acceptedCall = sipService.accept(call: incomingCall) else { return }
-        resetSessionAudioLevels()
-        activeCall = acceptedCall
-        consultationCall = nil
-        let record = recentCallRecord(displayName: acceptedCall.displayName, number: acceptedCall.number, direction: .incoming)
-        recentCalls.insert(
-            record,
-            at: 0
-        )
-        callRecordIDsByActiveCallID[acceptedCall.id] = record.id
-        sipService.associateRecordingRecord(record.id, with: acceptedCall.id)
-        refreshPJSIPMeterPolling()
+        guard addCall(direction: .incoming, connect: { sipService.accept(call: incomingCall) }) else { return }
         self.incomingCall = nil
         isIncomingCallModalVisible = false
         isIncomingCallSilenced = false
@@ -735,26 +687,6 @@ final class AppState: ObservableObject {
         recentCalls = Self.applyingFavorites(loadedFavorites, to: loadedRecentCalls)
     }
 
-    func startConsultation() {
-        guard let primaryCall = activeCall else { return }
-        let trimmed = dialedNumber.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-
-        guard let newCall = sipService.beginConsultationCall(to: trimmed, from: primaryCall) else { return }
-        resetSessionAudioLevels()
-        activeCall?.state = .onHold
-        consultationCall = newCall
-        let record = recentCallRecord(displayName: newCall.displayName, number: newCall.number, direction: .outgoing)
-        recentCalls.insert(
-            record,
-            at: 0
-        )
-        callRecordIDsByActiveCallID[newCall.id] = record.id
-        sipService.associateRecordingRecord(record.id, with: newCall.id)
-        refreshPJSIPMeterPolling()
-        clearDialedNumber()
-    }
-
     func transferActiveCall() {
         guard let primaryCall = activeCall, let consultationCall else { return }
         sipService.transfer(primaryCall: primaryCall, to: consultationCall)
@@ -774,6 +706,7 @@ final class AppState: ObservableObject {
     func mergeConference() {
         guard let primaryCall = activeCall, let consultationCall else { return }
         sipService.mergeIntoConference(primaryCall: primaryCall, consultationCall: consultationCall)
+        conferenceMembers = [primaryCall, consultationCall]
         activeCall = ActiveCall(
             displayName: "\(primaryCall.displayName), \(consultationCall.displayName)",
             number: "\(primaryCall.number), \(consultationCall.number)",
@@ -793,15 +726,16 @@ final class AppState: ObservableObject {
         switch role {
         case .primary:
             guard let activeCall else { return }
-            sipService.end(call: activeCall)
+            let endedCalls = conferenceMembers.isEmpty ? [activeCall] : conferenceMembers
+            conferenceMembers = []
+            endedCalls.forEach { sipService.end(call: $0) }
             self.activeCall = consultationCall
-            self.activeCall?.state = .active
             consultationCall = nil
         case .consultation:
             guard let consultationCall else { return }
             sipService.end(call: consultationCall)
             self.consultationCall = nil
-            activeCall?.state = .active
+            if let activeCall { sipService.resume(call: activeCall) }
         }
 
         if activeCall == nil, consultationCall == nil, isMicrophoneMuted {
@@ -873,7 +807,7 @@ final class AppState: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { return }
                 self.refreshAudioDeviceAvailability()
-                try? await Task.sleep(nanoseconds: 120_000_000_000)
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
     }
@@ -999,19 +933,10 @@ final class AppState: ObservableObject {
     }
 
     private func finalizeTranscription(for activeCallID: UUID) {
-        guard callRecordIDsByActiveCallID[activeCallID] != nil else { return }
-        guard settings.transcriptionEnabled else {
-            callRecordIDsByActiveCallID.removeValue(forKey: activeCallID)
-            return
-        }
-
-        transcriptionService.stopIfNeeded(for: activeCallID, enabled: settings.transcriptionEnabled) { [weak self] text in
-            guard let self, let text, let recordID = self.callRecordIDsByActiveCallID.removeValue(forKey: activeCallID) else { return }
-            Task { @MainActor in
-                guard let index = self.recentCalls.firstIndex(where: { $0.id == recordID }) else { return }
-                self.recentCalls[index].transcription = text
-            }
-        }
+        // A recorder callback consumes this mapping first. No callback means no completed recording.
+        guard let recordID = callRecordIDsByActiveCallID.removeValue(forKey: activeCallID),
+              settings.transcriptionEnabled else { return }
+        setProcessingError("Keine abgeschlossene Gesprächsaufnahme vorhanden. Bitte Mikrofon und Audio-Routing prüfen.", for: recordID)
     }
 
     private static func trimmedRecentCalls(_ calls: [CallRecord]) -> [CallRecord] {
@@ -1107,12 +1032,22 @@ enum ManagedCallRole {
 
 @MainActor
 extension AppState: SIPServiceDelegate {
+    func sipService(_ service: SIPServiceProtocol, didChangeAudioError error: String?) {
+        audioRoutingError = error
+    }
+
+    func sipService(_ service: SIPServiceProtocol, didFailCall reason: String) {
+        callError = reason
+    }
+
     func sipService(_ service: SIPServiceProtocol, didChangeConnectionStatus status: SIPConnectionStatus) {
         connectionStatus = status
     }
 
     func sipService(_ service: SIPServiceProtocol, didUpdateCall call: ActiveCall) {
-        if activeCall?.id == call.id {
+        if let index = conferenceMembers.firstIndex(where: { $0.id == call.id }) {
+            conferenceMembers[index] = call
+        } else if activeCall?.id == call.id {
             activeCall = call
         } else if consultationCall?.id == call.id {
             consultationCall = call
@@ -1127,19 +1062,22 @@ extension AppState: SIPServiceDelegate {
 
     func sipService(_ service: SIPServiceProtocol, didEndCall activeCallID: UUID) {
         finalizeTranscription(for: activeCallID)
-        if activeCall?.id == activeCallID {
+        if conferenceMembers.contains(where: { $0.id == activeCallID }) {
+            activeCall = conferenceMembers.first { $0.id != activeCallID }
+            conferenceMembers = []
+        } else if activeCall?.id == activeCallID {
             activeCall = consultationCall
-            activeCall?.state = .active
             consultationCall = nil
         } else if consultationCall?.id == activeCallID {
             consultationCall = nil
-            activeCall?.state = .active
+            if let activeCall { sipService.resume(call: activeCall) }
         }
 
         if activeCall == nil, consultationCall == nil, isMicrophoneMuted {
             isMicrophoneMuted = false
             sipService.setMicrophoneMuted(false)
         }
+        clearSessionAudioOverridesIfIdle()
         refreshPJSIPMeterPolling()
     }
 
@@ -1157,10 +1095,17 @@ extension AppState: SIPServiceDelegate {
         }
     }
 
+    private func setProcessingError(_ message: String?, for recordID: UUID) {
+        if let index = recentCalls.firstIndex(where: { $0.id == recordID }) {
+            recentCalls[index].processingError = message
+        }
+    }
+
     private func processRecording(recordID: UUID, local: URL?, remote: URL?) async {
         guard settings.transcriptionEnabled, !transcriptionJobs.contains(recordID),
               recentCalls.contains(where: { $0.id == recordID && $0.transcription?.isEmpty != false }) else { return }
         transcriptionJobs.insert(recordID)
+        setProcessingError(nil, for: recordID)
         defer { transcriptionJobs.remove(recordID) }
         let provider = selectedTranscriptionProvider
         transcriptionStatus = "\(provider.title): Aufnahme wird verarbeitet …"
@@ -1187,13 +1132,16 @@ extension AppState: SIPServiceDelegate {
             guard let localURL = prepared.0, let remoteURL = prepared.1 else {
                 throw TranscriptionFailure(message: "Die Aufnahme konnte nicht gelesen werden.")
             }
+            try ConversationAudio.validateTracks(local: localURL, remote: remoteURL)
             let transcript: String?
             if provider == .apple {
-                guard let first = await transcribePreparedSegmentsBackground(localURL, speaker: .local, enabled: true, service: service),
-                      let second = await transcribePreparedSegmentsBackground(remoteURL, speaker: .remote, enabled: true, service: service) else {
-                    throw TranscriptionFailure(message: "Apple Spracherkennung fehlgeschlagen oder Zeitlimit erreicht.")
+                let first = try await AppleRecordingTranscription.transcribe(localURL) { url in
+                    try await transcribePreparedSegmentsBackground(url, speaker: .local, enabled: true, service: service)
                 }
-                transcript = service.mergeSegments(local: first, remote: second)
+                let second = try await AppleRecordingTranscription.transcribe(remoteURL) { url in
+                    try await transcribePreparedSegmentsBackground(url, speaker: .remote, enabled: true, service: service)
+                }
+                transcript = CallTranscriptionService.mergeSegments(local: first, remote: second)
             } else {
                 let model = provider == .gemini ? settings.geminiTranscriptionModel : settings.openAITranscriptionModel
                 let client = CloudTranscription(provider: provider, apiKey: key, model: model)
@@ -1210,11 +1158,13 @@ extension AppState: SIPServiceDelegate {
             transcriptionStatus = "\(provider.title): Transkription abgeschlossen."
             if settings.automaticMinutes { await processMinutes(recordID: recordID) }
         } catch {
+            setProcessingError(error.localizedDescription, for: recordID)
             transcriptionStatus = "\(provider.title): \(error.localizedDescription) Aufnahme bleibt für einen erneuten Versuch erhalten."
         }
     }
 
     func sipService(_ service: SIPServiceProtocol, didReceiveIncomingCall call: IncomingCall) {
+        callError = nil
         incomingCall = call
         isIncomingCallModalVisible = true
         isIncomingCallSilenced = false

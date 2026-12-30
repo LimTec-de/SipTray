@@ -2,6 +2,16 @@ import AVFoundation
 import Foundation
 
 enum ConversationAudio {
+    static func validateTracks(local: URL, remote: URL) throws {
+        let durations = try [local, remote].map { url in
+            let file = try AVAudioFile(forReading: url)
+            return Double(file.length) / file.processingFormat.sampleRate
+        }
+        guard durations.allSatisfy({ $0 > 0 }), abs(durations[0] - durations[1]) <= 1 else {
+            throw TranscriptionFailure(message: "Die Gesprächsaufnahme ist unvollständig: Mikrofon \(String(format: "%.1f", durations[0])) s, Gegenseite \(String(format: "%.1f", durations[1])) s. Fehlendes Audio kann nicht transkribiert werden.")
+        }
+    }
+
     // Both PJSIP recorders use the same conference clock and start at call media activation.
     static func mix(local: URL, remote: URL, output: URL) throws -> TimeInterval {
         let files = try [local, remote].map { try AVAudioFile(forReading: $0, commonFormat: .pcmFormatFloat32, interleaved: false) }

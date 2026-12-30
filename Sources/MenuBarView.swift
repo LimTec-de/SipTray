@@ -41,6 +41,13 @@ struct MenuBarView: View {
 
             connectionStatusBanner
 
+            ForEach([state.audioRoutingError, state.callError].compactMap { $0 }, id: \.self) { error in
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if state.activeCall != nil {
                 activeCallPanel
                 Divider()
@@ -57,7 +64,7 @@ struct MenuBarView: View {
                     )
                         .textFieldStyle(.roundedBorder)
                     if state.activeCall != nil {
-                        Button("Rückfrage") { state.startConsultation() }
+                        Button("Rückfrage") { state.placeCall() }
                     }
                     Button {
                         state.placeCall()
@@ -330,6 +337,13 @@ private struct RecentCallRow: View {
                 Text(recentCallTimestampFormatter.string(from: call.date))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let error = call.processingError {
+                    Text(error)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                        .help(error)
+                }
             }
             Spacer()
             if isHovered {
@@ -340,16 +354,24 @@ private struct RecentCallRow: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
-
+            }
+            if state.minutesJobs.contains(call.id) || state.transcriptionJobs.contains(call.id) {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: 16, height: 16)
+                    .help(state.minutesJobs.contains(call.id) ? "KI-Protokoll wird erstellt …" : "Aufnahme wird transkribiert …")
+                    .accessibilityLabel(state.minutesJobs.contains(call.id) ? "KI-Protokoll wird erstellt" : "Aufnahme wird transkribiert")
+            } else if isHovered || call.processingError != nil || call.transcription != nil {
                 Button {
                     state.showTranscript(for: call)
                 } label: {
-                    Image(systemName: "text.bubble")
+                    Image(systemName: call.processingError == nil ? "text.bubble" : "exclamationmark.bubble")
                         .foregroundStyle(call.transcription == nil ? .tertiary : .secondary)
                 }
                 .disabled(call.transcription == nil)
                 .buttonStyle(.borderless)
-
+            }
+            if isHovered {
                 Button {
                     state.call(record: call)
                 } label: {

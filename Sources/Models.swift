@@ -70,6 +70,7 @@ struct CallRecord: Codable, Identifiable, Equatable {
     var conversationMinutes: String?
     var minutesStatus: String?
     var minutesModel: String?
+    var processingError: String?
     var disposition: Disposition?
     var answeredBy: String?
     var queueName: String?

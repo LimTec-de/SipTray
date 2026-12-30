@@ -2,6 +2,12 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var state: AppState
+    @State private var sipDraft: SIPSettings
+
+    init(state: AppState) {
+        self.state = state
+        _sipDraft = State(initialValue: state.settings.sip)
+    }
 
     var body: some View {
         TabView {
@@ -49,50 +55,13 @@ struct SettingsView: View {
                     }
                 }
 
-                TextField(
-                    "VoIP Server",
-                    text: Binding(
-                        get: { state.settings.sip.server },
-                        set: { newValue in
-                            state.updateSIPSettings { settings in
-                                settings.server = newValue
-                            }
-                        }
-                    )
-                )
-                TextField(
-                    "Anzeigename",
-                    text: Binding(
-                        get: { state.settings.sip.displayName },
-                        set: { newValue in
-                            state.updateSIPSettings { settings in
-                                settings.displayName = newValue
-                            }
-                        }
-                    )
-                )
-                TextField(
-                    "SIP Benutzername",
-                    text: Binding(
-                        get: { state.settings.sip.username },
-                        set: { newValue in
-                            state.updateSIPSettings { settings in
-                                settings.username = newValue
-                            }
-                        }
-                    )
-                )
-                SecureField(
-                    "Passwort",
-                    text: Binding(
-                        get: { state.settings.sip.password },
-                        set: { newValue in
-                            state.updateSIPSettings { settings in
-                                settings.password = newValue
-                            }
-                        }
-                    )
-                )
+                TextField("VoIP Server", text: $sipDraft.server)
+                TextField("Anzeigename", text: $sipDraft.displayName)
+                TextField("SIP Benutzername", text: $sipDraft.username)
+                SecureField("Passwort", text: $sipDraft.password)
+                // Applied as a whole: registering on every keystroke would send incomplete passwords to the server.
+                Button("Übernehmen") { state.applySIPSettings(sipDraft) }
+                    .disabled(sipDraft == state.settings.sip)
             }
         }
         .formStyle(.grouped)
