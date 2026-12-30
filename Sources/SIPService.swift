@@ -5,11 +5,13 @@ import AVFoundation
 
 @MainActor
 protocol SIPServiceDelegate: AnyObject {
+    func sipService(_ service: SIPServiceProtocol, didChangeAudioError error: String?)
     func sipService(_ service: SIPServiceProtocol, didChangeConnectionStatus status: SIPConnectionStatus)
     func sipService(_ service: SIPServiceProtocol, didReceiveIncomingCall call: IncomingCall)
     func sipService(_ service: SIPServiceProtocol, didMissCall call: IncomingCall)
     func sipService(_ service: SIPServiceProtocol, didUpdateCall call: ActiveCall)
     func sipService(_ service: SIPServiceProtocol, didEndCall activeCallID: UUID)
+    func sipService(_ service: SIPServiceProtocol, didFailCall reason: String)
     func sipService(
         _ service: SIPServiceProtocol,
         didFinishCallRecording activeCallID: UUID,
@@ -29,7 +31,8 @@ protocol SIPServiceProtocol: AnyObject {
     func associateRecordingRecord(_ recordID: UUID, with activeCallID: UUID)
     func start()
     func placeCall(to number: String) -> ActiveCall?
-    func beginConsultationCall(to number: String, from activeCall: ActiveCall) -> ActiveCall?
+    func hold(call: ActiveCall) -> Bool
+    func resume(call: ActiveCall)
     func transfer(primaryCall: ActiveCall, to consultationCall: ActiveCall)
     func mergeIntoConference(primaryCall: ActiveCall, consultationCall: ActiveCall)
     func end(call: ActiveCall)
@@ -127,7 +130,6 @@ final class PJSIPSIPService: SIPServiceProtocol {
     private let monitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "de.limtec.siptray.network")
     private let diagnostics = DiagnosticsLogger()
-    private let systemAudioRouteController = SystemAudioRouteController()
 
     private var settings = SIPSettings()
     private var audioSelection = AudioRouteSelection()
@@ -160,9 +162,13 @@ final class PJSIPSIPService: SIPServiceProtocol {
     private var sessionMicrophoneVolume: Float = 1.0
     private var sessionSpeakerVolume: Float = 1.0
     private var pendingOutgoingAttempts: [UUID: PendingOutgoingCallAttempt] = [:]
+    private var heldCallUUIDs: Set<UUID> = []
+    private var conferenceCallUUIDs: Set<UUID> = []
     private var transcriptionEnabled = false
     private var transcriptionDirectoryURL: URL?
     private var currentExtraCaptureDeviceID: Int32?
+    private var audioRoutingNeedsRefresh = false
+    private var deferredAudioRoutingTask: Task<Void, Never>?
     private var callRecordingsByActiveUUID: [UUID: CallRecordingState] = [:]
     private var recordingRecordIDsByActiveUUID: [UUID: UUID] = [:]
     private var monitoredFavoriteContacts: [String: Contact] = [:]
@@ -173,7 +179,7 @@ final class PJSIPSIPService: SIPServiceProtocol {
         ringtoneRestartTask?.cancel()
         ringbackRestartTask?.cancel()
         monitor.cancel()
-        systemAudioRouteController.restoreIfNeeded()
+        deferredAudioRoutingTask?.cancel()
         if didInitializePJSIP {
             sipphone_pj_register_thread_if_needed("siptray")
             if ringtonePlayerID != spInvalidID {
@@ -193,8 +199,25 @@ final class PJSIPSIPService: SIPServiceProtocol {
     }
 
     func configureAudio(selection: AudioRouteSelection, deviceCatalog: [AudioRouteKind: [HostAudioDevice]]) {
+        guard audioSelection != selection || systemDeviceCatalog != deviceCatalog || audioRoutingNeedsRefresh else { return }
+        let refreshDevices = systemDeviceCatalog != deviceCatalog || audioRoutingNeedsRefresh
         audioSelection = selection
         systemDeviceCatalog = deviceCatalog
+        if didInitializePJSIP, refreshDevices {
+            // Device indices can change on refresh; reopen streams using newly resolved indices.
+            _ = sp_pjsip_clear_extra_capture_device()
+            currentExtraCaptureDeviceID = nil
+            let closeStatus = sp_pjsip_set_null_sound_device()
+            guard closeStatus == 0 else {
+                reportAudioError("Audiogeräte konnten nicht geschlossen werden", status: closeStatus)
+                return
+            }
+            let status = sp_pjsip_refresh_audio_devices()
+            guard status == 0 else {
+                reportAudioError("Audiogeräte konnten nicht aktualisiert werden", status: status)
+                return
+            }
+        }
         diagnostics.log("configure audio ringtone=\(selection.ringtoneDeviceIDs) speaker=\(selection.speakerDeviceIDs) microphone=\(selection.microphoneDeviceIDs)")
         restorePreferredAudioRouting()
     }
@@ -265,10 +288,28 @@ final class PJSIPSIPService: SIPServiceProtocol {
         return call
     }
 
-    func beginConsultationCall(to number: String, from activeCall: ActiveCall) -> ActiveCall? {
-        guard let primaryCallID = activeCallsByUUID[activeCall.id] else { return nil }
-        _ = sp_pjsip_hold(primaryCallID)
-        return placeCall(to: number)
+    func hold(call: ActiveCall) -> Bool {
+        guard let callID = activeCallsByUUID[call.id] else { return false }
+        guard !heldCallUUIDs.contains(call.id) else { return true }
+        let status = sp_pjsip_hold(callID)
+        guard status == 0 else {
+            delegate?.sipService(self, didFailCall: "Gespräch konnte nicht gehalten werden: \(pjsipStatusText(for: status))")
+            return false
+        }
+        heldCallUUIDs.insert(call.id)
+        _ = sp_pjsip_detach_audio(callID)
+        // Pause both tracks together, otherwise their lengths differ and transcription rejects them.
+        if let recording = callRecordingsByActiveUUID[call.id],
+           let localID = recording.localRecorderID, let remoteID = recording.remoteRecorderID {
+            _ = sp_pjsip_pause_call_recording(localID, remoteID)
+        }
+        return true
+    }
+
+    func resume(call: ActiveCall) {
+        guard let callID = activeCallsByUUID[call.id], heldCallUUIDs.remove(call.id) != nil else { return }
+        // Refused while the hold request is still pending; handleCallMediaState then resumes.
+        _ = sp_pjsip_unhold(callID)
     }
 
     func transfer(primaryCall: ActiveCall, to consultationCall: ActiveCall) {
@@ -280,15 +321,15 @@ final class PJSIPSIPService: SIPServiceProtocol {
     }
 
     func mergeIntoConference(primaryCall: ActiveCall, consultationCall: ActiveCall) {
-        guard
-            let primaryCallID = activeCallsByUUID[primaryCall.id],
-            let consultationCallID = activeCallsByUUID[consultationCall.id]
-        else { return }
-        _ = sp_pjsip_conference_connect(primaryCallID, consultationCallID)
+        conferenceCallUUIDs = [primaryCall.id, consultationCall.id]
+        resume(call: primaryCall)
+        connectConferenceAudio()
     }
 
     func end(call: ActiveCall) {
         guard let callID = activeCallsByUUID[call.id] else { return }
+        // Without a pending attempt the disconnect neither redials nor counts as a failed call.
+        pendingOutgoingAttempts.removeValue(forKey: call.id)
         _ = sp_pjsip_hangup(callID, 0)
     }
 
@@ -319,8 +360,7 @@ final class PJSIPSIPService: SIPServiceProtocol {
     func silence(call: IncomingCall) {
         guard let callID = incomingCallsByUUID[call.id] else { return }
         silencedIncomingCallIDs.insert(callID)
-        stopRingtone()
-        _ = sp_pjsip_set_null_sound_device()
+        restorePreferredAudioRouting()
     }
 
     func setMicrophoneMuted(_ muted: Bool) {
@@ -353,7 +393,7 @@ final class PJSIPSIPService: SIPServiceProtocol {
 
         var callTX: UInt32 = 0
         var callRX: UInt32 = 0
-        if let callID = activeCallsByUUID.values.first {
+        if let callID = activeCallsByUUID.first(where: { !heldCallUUIDs.contains($0.key) })?.value {
             _ = sp_pjsip_get_call_signal_levels(callID, &callTX, &callRX)
         }
 
@@ -367,10 +407,7 @@ final class PJSIPSIPService: SIPServiceProtocol {
         _ = accID
         diagnostics.log("incoming call id=\(callID)")
         let incoming = registerIncomingCall(callID: callID)
-        if shouldPlayRingtone(for: callID) {
-            applyRingingAudioRouting()
-            startRingtone()
-        }
+        restorePreferredAudioRouting()
         delegate?.sipService(self, didReceiveIncomingCall: incoming)
     }
 
@@ -400,16 +437,13 @@ final class PJSIPSIPService: SIPServiceProtocol {
                 if retryOutgoingCallIfNeeded(activeUUID: activeUUID, failedCallID: callID, info: info) {
                     return
                 }
-                finishRecordingIfNeeded(for: activeUUID)
-                if info.state == spCallStateDisconnected,
+                if pendingOutgoingAttempts[activeUUID] != nil,
                    info.lastStatus >= 300,
                    info.mediaStatus != spMediaStatusActive {
                     let detail = info.lastStatusText.isEmpty ? "SIP \(info.lastStatus)" : info.lastStatusText
-                    publishStatus(.disconnected(reason: "Anruf fehlgeschlagen: \(detail)"))
+                    delegate?.sipService(self, didFailCall: "Anruf fehlgeschlagen: \(detail)")
                 }
-                pendingOutgoingAttempts.removeValue(forKey: activeUUID)
-                unregisterActiveCall(callID: callID)
-                delegate?.sipService(self, didEndCall: activeUUID)
+                finishActiveCall(activeUUID, callID: callID)
             }
 
             restorePreferredAudioRouting()
@@ -431,6 +465,11 @@ final class PJSIPSIPService: SIPServiceProtocol {
     func handleCallMediaState(callID: Int32) {
         guard let info = callInfo(for: callID) else { return }
         diagnostics.log("call media state id=\(callID) state=\(info.state) media=\(info.mediaStatus)")
+        if info.mediaStatus == spMediaStatusLocalHold,
+           let activeUUID = callIDToActiveUUID[callID], !heldCallUUIDs.contains(activeUUID) {
+            _ = sp_pjsip_unhold(callID)
+            return
+        }
         guard info.mediaStatus == spMediaStatusActive || info.mediaStatus == spMediaStatusRemoteHold else {
             return
         }
@@ -443,6 +482,8 @@ final class PJSIPSIPService: SIPServiceProtocol {
                 hadMedia: true
             )
         }
+
+        if let activeUUID = callIDToActiveUUID[callID], heldCallUUIDs.contains(activeUUID) { return }
 
         applyActiveAudioRouting()
         _ = sp_pjsip_attach_audio(callID)
@@ -753,6 +794,15 @@ final class PJSIPSIPService: SIPServiceProtocol {
         }
     }
 
+    private func finishActiveCall(_ activeUUID: UUID, callID: Int32) {
+        finishRecordingIfNeeded(for: activeUUID)
+        pendingOutgoingAttempts.removeValue(forKey: activeUUID)
+        heldCallUUIDs.remove(activeUUID)
+        conferenceCallUUIDs.remove(activeUUID)
+        unregisterActiveCall(callID: callID)
+        delegate?.sipService(self, didEndCall: activeUUID)
+    }
+
     private func handleDisconnectedCallWithoutInfo(callID: Int32) {
         var didChangeTrackedCalls = false
 
@@ -772,9 +822,7 @@ final class PJSIPSIPService: SIPServiceProtocol {
         }
 
         if let activeUUID = callIDToActiveUUID[callID] {
-            pendingOutgoingAttempts.removeValue(forKey: activeUUID)
-            unregisterActiveCall(callID: callID)
-            delegate?.sipService(self, didEndCall: activeUUID)
+            finishActiveCall(activeUUID, callID: callID)
             didChangeTrackedCalls = true
         }
 
@@ -802,6 +850,7 @@ final class PJSIPSIPService: SIPServiceProtocol {
         guard activeCallsByUUID[id] != nil else { return nil }
         let parsed = parseRemoteIdentity(from: info.remoteInfo)
         let state: ActiveCall.State = {
+            if heldCallUUIDs.contains(id) { return .onHold }
             switch (info.state, info.mediaStatus) {
             case (_, spMediaStatusLocalHold), (_, spMediaStatusRemoteHold):
                 return .onHold
@@ -830,10 +879,15 @@ final class PJSIPSIPService: SIPServiceProtocol {
 
     private func restorePreferredAudioRouting() {
         guard didInitializePJSIP else { return }
+        audioRoutingNeedsRefresh = false
         diagnostics.log("restore audio routing activeCalls=\(activeCallsByUUID.count) incomingCalls=\(incomingCallsByUUID.count)")
         if hasAudibleIncomingCalls {
             stopRingback()
-            applyRingingAudioRouting()
+            if activeCallsByUUID.isEmpty {
+                applyRingingAudioRouting()
+            } else {
+                applyActiveAudioRouting()
+            }
             startRingtone()
         } else if hasOutgoingRingbackCalls {
             stopRingtone()
@@ -848,6 +902,16 @@ final class PJSIPSIPService: SIPServiceProtocol {
             stopRingback()
             applyIdleAudioRouting()
         }
+        if !audioRoutingNeedsRefresh {
+            delegate?.sipService(self, didChangeAudioError: nil)
+        }
+    }
+
+    private func reportAudioError(_ message: String, status: Int32? = nil) {
+        audioRoutingNeedsRefresh = true
+        let detail = status.map { "\(message): \(pjsipStatusText(for: $0))" } ?? message
+        diagnostics.log(detail)
+        delegate?.sipService(self, didChangeAudioError: detail)
     }
 
     private func startRingtone() {
@@ -946,10 +1010,6 @@ final class PJSIPSIPService: SIPServiceProtocol {
         }
     }
 
-    private func shouldPlayRingtone(for callID: Int32) -> Bool {
-        !silencedIncomingCallIDs.contains(callID)
-    }
-
     private func ensureRingtoneFile() -> URL? {
         if let ringtoneFileURL {
             return ringtoneFileURL
@@ -981,9 +1041,10 @@ final class PJSIPSIPService: SIPServiceProtocol {
     }
 
     private func applyRingingAudioRouting() {
+        // During a call the ringtone is mixed into its speaker output; microphone and devices stay untouched.
+        guard activeCallsByUUID.isEmpty else { return }
         _ = sp_pjsip_clear_extra_capture_device()
         currentExtraCaptureDeviceID = nil
-        applySystemAudioFallback(inputHostID: nil, outputHostID: preferredHostDeviceID(for: .ringtone))
         applyPlayback(
             capture: nil,
             playback: preferredOutputDeviceID(for: .ringtone),
@@ -994,7 +1055,6 @@ final class PJSIPSIPService: SIPServiceProtocol {
     private func applyRingbackAudioRouting() {
         _ = sp_pjsip_clear_extra_capture_device()
         currentExtraCaptureDeviceID = nil
-        applySystemAudioFallback(inputHostID: nil, outputHostID: preferredHostDeviceID(for: .speaker))
         applyPlayback(
             capture: nil,
             playback: preferredOutputDeviceID(for: .speaker),
@@ -1003,13 +1063,15 @@ final class PJSIPSIPService: SIPServiceProtocol {
     }
 
     private func applyActiveAudioRouting() {
-        applySystemAudioFallback(
-            inputHostID: preferredHostDeviceID(for: .microphone),
-            outputHostID: preferredHostDeviceID(for: .speaker)
-        )
         let preferredCapture = preferredInputDeviceID() ?? spInvalidID
+        guard !audioRoutingNeedsRefresh else { return }
         if currentExtraCaptureDeviceID != preferredCapture {
-            _ = sp_pjsip_set_extra_capture_device(preferredCapture)
+            let status = sp_pjsip_set_extra_capture_device(preferredCapture)
+            guard status == 0 else {
+                currentExtraCaptureDeviceID = nil
+                reportAudioError("Mikrofon konnte nicht geöffnet werden", status: status)
+                return
+            }
             currentExtraCaptureDeviceID = preferredCapture
         }
         applyPlayback(
@@ -1018,6 +1080,9 @@ final class PJSIPSIPService: SIPServiceProtocol {
             mode: spSpeakerOnlyMode
         )
         reattachActiveCallAudio()
+        for (activeUUID, recording) in callRecordingsByActiveUUID where !heldCallUUIDs.contains(activeUUID) {
+            startRecordingIfNeeded(for: activeUUID, callID: recording.callID)
+        }
         applySessionAudioLevels()
         applyMicrophoneMuteState()
     }
@@ -1025,11 +1090,9 @@ final class PJSIPSIPService: SIPServiceProtocol {
     private func applyIdleAudioRouting() {
         _ = sp_pjsip_clear_extra_capture_device()
         currentExtraCaptureDeviceID = nil
-        systemAudioRouteController.restoreIfNeeded()
 
         if currentStatus == .connected {
             diagnostics.log("audio -> idle speaker-only prewarm")
-            applySystemAudioFallback(inputHostID: nil, outputHostID: preferredHostDeviceID(for: .speaker))
             applyPlayback(
                 capture: nil,
                 playback: preferredOutputDeviceID(for: .speaker),
@@ -1042,14 +1105,18 @@ final class PJSIPSIPService: SIPServiceProtocol {
     }
 
     private func scheduleDeferredAudioRoutingRefresh() {
+        deferredAudioRoutingTask?.cancel()
         guard didInitializePJSIP else { return }
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            self?.applyActiveAudioRouting()
-        }
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 900_000_000)
-            self?.applyActiveAudioRouting()
+        deferredAudioRoutingTask = Task { @MainActor [weak self] in
+            for delay: UInt64 in [250_000_000, 650_000_000] {
+                do { try await Task.sleep(nanoseconds: delay) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                if self.audioRoutingNeedsRefresh {
+                    self.configureAudio(selection: self.audioSelection, deviceCatalog: self.systemDeviceCatalog)
+                } else {
+                    self.restorePreferredAudioRouting()
+                }
+            }
         }
     }
 
@@ -1064,9 +1131,16 @@ final class PJSIPSIPService: SIPServiceProtocol {
 
     private func reattachActiveCallAudio() {
         guard didInitializePJSIP else { return }
-        for callID in activeCallsByUUID.values {
+        for (activeUUID, callID) in activeCallsByUUID where !heldCallUUIDs.contains(activeUUID) {
             _ = sp_pjsip_attach_audio(callID)
         }
+        connectConferenceAudio()
+    }
+
+    private func connectConferenceAudio() {
+        let callIDs = conferenceCallUUIDs.compactMap { activeCallsByUUID[$0] }
+        guard callIDs.count == 2 else { return }
+        _ = sp_pjsip_conference_connect(callIDs[0], callIDs[1])
     }
 
     private func applySessionAudioLevels() {
@@ -1080,7 +1154,7 @@ final class PJSIPSIPService: SIPServiceProtocol {
     }
 
     private func applyPlayback(capture: Int32?, playback: Int32?, mode: UInt32) {
-        guard didInitializePJSIP else { return }
+        guard didInitializePJSIP, !audioRoutingNeedsRefresh else { return }
         let requestedCapture = capture ?? spInvalidID
         let requestedPlayback = playback ?? spInvalidID
         let status: Int32
@@ -1091,7 +1165,7 @@ final class PJSIPSIPService: SIPServiceProtocol {
         }
 
         guard status == 0 else {
-            publishStatus(.disconnected(reason: "Audio-Routing fehlgeschlagen: \(pjsipStatusText(for: status))"))
+            reportAudioError("Audio-Routing fehlgeschlagen", status: status)
             return
         }
 
@@ -1116,19 +1190,6 @@ final class PJSIPSIPService: SIPServiceProtocol {
         resolvePJSIPDeviceID(for: kind)
     }
 
-    private func preferredHostDeviceID(for kind: AudioRouteKind) -> String? {
-        let selectedIDs = audioSelection.ids(for: kind)
-        let hostDevices = systemDeviceCatalog[kind, default: []]
-
-        for id in selectedIDs where id != AudioDeviceService.systemDefaultID {
-            if let device = hostDevices.first(where: { $0.id == id && $0.isOnline }) {
-                return String(device.coreAudioID)
-            }
-        }
-
-        return nil
-    }
-
     private func resolvePJSIPDeviceID(for kind: AudioRouteKind) -> Int32? {
         let selectedIDs = audioSelection.ids(for: kind)
         let hostDevices = systemDeviceCatalog[kind, default: []]
@@ -1141,18 +1202,14 @@ final class PJSIPSIPService: SIPServiceProtocol {
                 diagnostics.log("resolved \(kind.rawValue) host=\(hostDevice.name)#\(hostDevice.id) -> pjsip=\(match.name)#\(match.id)")
                 return match.id
             }
-            diagnostics.log("failed resolve \(kind.rawValue) host=\(hostDevice.name)#\(hostDevice.id)")
+            reportAudioError("Bevorzugtes Audiogerät ist noch nicht im Audiotreiber verfügbar: \(hostDevice.name)")
+            return nil
         }
 
         if selectedIDs.contains(AudioDeviceService.systemDefaultID) {
             diagnostics.log("resolved \(kind.rawValue) -> system default fallback")
         }
         return nil
-    }
-
-    private func applySystemAudioFallback(inputHostID: String?, outputHostID: String?) {
-        systemAudioRouteController.apply(inputDeviceID: inputHostID, outputDeviceID: outputHostID)
-        diagnostics.log("host audio fallback input=\(inputHostID ?? "system-default") output=\(outputHostID ?? "system-default")")
     }
 
     private func syncFavoritePresenceSubscriptions() {
@@ -1359,7 +1416,7 @@ final class PJSIPSIPService: SIPServiceProtocol {
         }
 
         if lastStatus != -1 {
-            publishStatus(.disconnected(reason: "Anrufaufbau fehlgeschlagen: \(pjsipStatusText(for: lastStatus))"))
+            delegate?.sipService(self, didFailCall: "Anrufaufbau fehlgeschlagen: \(pjsipStatusText(for: lastStatus))")
         }
         return false
     }
@@ -1377,7 +1434,6 @@ final class PJSIPSIPService: SIPServiceProtocol {
 
         unregisterActiveCall(callID: failedCallID)
         pendingOutgoingAttempts.removeValue(forKey: activeUUID)
-        publishStatus(.connecting)
         return attemptOutgoingCall(
             for: activeUUID,
             originalNumber: pending.originalNumber,
@@ -1434,7 +1490,14 @@ final class PJSIPSIPService: SIPServiceProtocol {
 
     private func startRecordingIfNeeded(for activeUUID: UUID, callID: Int32) {
         guard transcriptionEnabled, let transcriptionDirectoryURL else { return }
-        guard callRecordingsByActiveUUID[activeUUID] == nil else { return }
+        if let recording = callRecordingsByActiveUUID[activeUUID],
+           let localID = recording.localRecorderID, let remoteID = recording.remoteRecorderID {
+            let status = sp_pjsip_refresh_call_recording(callID, localID, remoteID)
+            if status != 0 {
+                diagnostics.log("Recorder reconnect failed: \(status)")
+            }
+            return
+        }
 
         try? FileManager.default.createDirectory(at: transcriptionDirectoryURL, withIntermediateDirectories: true)
         let recordingID = recordingRecordIDsByActiveUUID[activeUUID] ?? activeUUID

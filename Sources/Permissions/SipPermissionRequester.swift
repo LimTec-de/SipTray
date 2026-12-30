@@ -15,9 +15,9 @@ enum SipPermissionRequester {
         let microphoneURL = base + "Privacy_Microphone"
         let speechURL = base + "Privacy_SpeechRecognition"
         var steps = [PermissionStep(
-            title: "Mikrofon", settingsURLString: microphoneURL,
+            title: "Mikrofon", purpose: "Gespräche führen", settingsURLString: microphoneURL,
             isGranted: { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized },
-            needsRestartToTakeEffect: false,
+            resetEntry: { try await resetEntry(service: "Microphone") },
             requestAccess: { completion in
                 if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
                     AVCaptureDevice.requestAccess(for: .audio) { _ in
@@ -31,9 +31,9 @@ enum SipPermissionRequester {
         )]
         if includeSpeechRecognition {
             steps.append(PermissionStep(
-                title: "Spracherkennung", settingsURLString: speechURL,
+                title: "Spracherkennung", purpose: "Gespräche auf diesem Mac transkribieren", settingsURLString: speechURL,
                 isGranted: { SFSpeechRecognizer.authorizationStatus() == .authorized },
-                needsRestartToTakeEffect: false,
+                resetEntry: { try await resetEntry(service: "SpeechRecognition") },
                 requestAccess: { completion in
                     if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
                         SFSpeechRecognizer.requestAuthorization { _ in
@@ -52,5 +52,28 @@ enum SipPermissionRequester {
     private static func openSettings(_ urlString: String) {
         guard let url = URL(string: urlString) else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    private struct ResetError: LocalizedError {
+        let status: Int32
+        var errorDescription: String? { "tccutil exited with status \(status)" }
+    }
+
+    private static func resetEntry(service: String) async throws {
+        guard let bundleIdentifier = Bundle.main.bundleIdentifier else {
+            preconditionFailure("SipTray runs from its app bundle")
+        }
+        let status = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, Error>) in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            process.arguments = ["reset", service, bundleIdentifier]
+            process.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
+            do {
+                try process.run()
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+        guard status == 0 else { throw ResetError(status: status) }
     }
 }

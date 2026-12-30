@@ -38,10 +38,10 @@ final class AppCoordinator: ObservableObject {
             .store(in: &cancellables)
 
         state.$incomingCall
-            .combineLatest(state.$isIncomingCallModalVisible, state.$isIncomingCallSilenced)
+            .combineLatest(state.$isIncomingCallModalVisible, state.$isIncomingCallSilenced, state.$callError)
             .receive(on: RunLoop.main)
-            .sink { [weak self] call, isVisible, isSilenced in
-                self?.updateIncomingCallWindow(call: call, isVisible: isVisible, isSilenced: isSilenced)
+            .sink { [weak self] call, isVisible, isSilenced, error in
+                self?.updateIncomingCallWindow(call: call, isVisible: isVisible, isSilenced: isSilenced, error: error)
             }
             .store(in: &cancellables)
 
@@ -106,7 +106,7 @@ final class AppCoordinator: ObservableObject {
         openMenuBarPopover()
     }
 
-    private func updateIncomingCallWindow(call: IncomingCall?, isVisible: Bool, isSilenced: Bool) {
+    private func updateIncomingCallWindow(call: IncomingCall?, isVisible: Bool, isSilenced: Bool, error: String?) {
         guard let call, isVisible else {
             incomingCallWindowController?.close()
             incomingCallWindowController = nil
@@ -116,6 +116,7 @@ final class AppCoordinator: ObservableObject {
         let view = IncomingCallView(
             call: call,
             isSilenced: isSilenced,
+            error: error,
             onAccept: { [weak self] in self?.state.acceptIncomingCall() },
             onDecline: { [weak self] in self?.state.declineIncomingCall() },
             onClose: { [weak self] in self?.state.silenceIncomingCall() }

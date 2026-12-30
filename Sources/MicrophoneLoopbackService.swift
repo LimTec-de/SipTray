@@ -1,10 +1,12 @@
 import AVFoundation
+import AudioToolbox
 import Foundation
 
 final class MicrophoneLoopbackService {
     enum LoopbackError: LocalizedError {
         case microphonePermissionDenied
         case noInputDevice
+        case deviceSelectionFailed(OSStatus)
 
         var errorDescription: String? {
             switch self {
@@ -12,11 +14,12 @@ final class MicrophoneLoopbackService {
                 return "Mikrofonzugriff wurde nicht erlaubt. Bitte in Systemeinstellungen > Datenschutz > Mikrofon fuer SipTray aktivieren."
             case .noInputDevice:
                 return "Kein Mikrofon verfuegbar."
+            case .deviceSelectionFailed(let status):
+                return "Audiogeraet fuer Mikrofontest konnte nicht ausgewaehlt werden (\(status))."
             }
         }
     }
 
-    private let routeController = SystemAudioRouteController()
     private var engine: AVAudioEngine?
     var onLevelsChanged: ((Float, Float) -> Void)?
 
@@ -27,14 +30,13 @@ final class MicrophoneLoopbackService {
     func start(inputDeviceID: String?, outputDeviceID: String?) throws {
         stop()
 
-        routeController.apply(inputDeviceID: inputDeviceID, outputDeviceID: outputDeviceID)
-
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
+        try selectDevice(inputDeviceID, for: inputNode)
+        try selectDevice(outputDeviceID, for: engine.outputNode)
         let mixerNode = engine.mainMixerNode
         let inputFormat = inputNode.inputFormat(forBus: 0)
         guard inputFormat.channelCount > 0 else {
-            routeController.restoreIfNeeded()
             throw LoopbackError.noInputDevice
         }
 
@@ -70,7 +72,19 @@ final class MicrophoneLoopbackService {
         engine?.reset()
         engine = nil
         onLevelsChanged?(0, 0)
-        routeController.restoreIfNeeded()
+    }
+
+    private func selectDevice(_ deviceID: String?, for node: AVAudioIONode) throws {
+        guard let deviceID else { return }
+        guard var id = UInt32(deviceID), let audioUnit = node.audioUnit else {
+            throw LoopbackError.deviceSelectionFailed(kAudio_ParamError)
+        }
+        // Route this engine only; never change the macOS default devices.
+        let status = AudioUnitSetProperty(
+            audioUnit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
+            0, &id, UInt32(MemoryLayout<UInt32>.size)
+        )
+        guard status == noErr else { throw LoopbackError.deviceSelectionFailed(status) }
     }
 
     private static func normalizedLevel(for buffer: AVAudioPCMBuffer) -> Float {

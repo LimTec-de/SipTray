@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="SipTray"
 BUILD_CONFIGURATION="${BUILD_CONFIGURATION:-release}"
-INSTALL_DIR="${INSTALL_DIR:-$HOME/Applications}"
+INSTALL_DIR="${INSTALL_DIR:-/Applications}"
 BUNDLE_DIR="$ROOT_DIR/.build/${APP_NAME}.app"
 CONTENTS_DIR="$BUNDLE_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
@@ -18,7 +18,7 @@ TARGET_APP="$INSTALL_DIR/$APP_NAME.app"
 ENTITLEMENTS_PATH="$ROOT_DIR/.build/${APP_NAME}.entitlements"
 PJSIP_DIR="$ROOT_DIR/Vendor/pjproject"
 PJSIP_BUILD_STAMP="$PJSIP_DIR/.codex-local-build-stamp"
-SIGNING_IDENTITY="${SIGNING_IDENTITY:-Developer ID Application: LimTec GmbH (BPPQ4T72QP)}"
+SIGNING_IDENTITY="-"
 
 prepare_pjsip() {
   if [[ -f "$PJSIP_BUILD_STAMP" ]] && [[ "$PJSIP_DIR/pjmedia/src/pjmedia-audiodev/coreaudio_dev.m" -nt "$PJSIP_BUILD_STAMP" ]]; then
@@ -130,11 +130,13 @@ SWIFT
 
 echo "Building ${APP_NAME} (${BUILD_CONFIGURATION})..."
 prepare_pjsip
+# The macOS 27 SDK needs the SwiftUI macro plugin, which only the full Xcode contains.
+if [[ -z "${SDKROOT:-}" && "$(xcode-select -p)" == */CommandLineTools ]]; then
+  export SDKROOT="$(xcode-select -p)/SDKs/MacOSX26.sdk"
+fi
 MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c "$BUILD_CONFIGURATION"
 
-EXECUTABLE_PATH="$(
-  find "$ROOT_DIR/.build" -type f -path "*/${BUILD_CONFIGURATION}/${APP_NAME}" | head -n 1
-)"
+EXECUTABLE_PATH="$(swift build -c "$BUILD_CONFIGURATION" --show-bin-path)/$APP_NAME"
 
 if [[ ! -x "$EXECUTABLE_PATH" ]]; then
   echo "Build artifact not found: $EXECUTABLE_PATH" >&2
@@ -233,10 +235,12 @@ echo "Signing with $SIGNING_IDENTITY..."
 /usr/bin/codesign \
   --force \
   --deep \
-  --options runtime \
+  --options 0 \
   --entitlements "$ENTITLEMENTS_PATH" \
   --sign "$SIGNING_IDENTITY" \
   "$TARGET_APP"
+
+/usr/bin/codesign --verify --deep --strict "$TARGET_APP"
 
 echo "Installed: $TARGET_APP"
 echo "Run with: open \"$TARGET_APP\""

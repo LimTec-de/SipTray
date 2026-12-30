@@ -3,6 +3,7 @@ import SwiftUI
 struct IncomingCallView: View {
     let call: IncomingCall
     let isSilenced: Bool
+    let error: String?
     let onAccept: () -> Void
     let onDecline: () -> Void
     let onClose: () -> Void
@@ -25,6 +26,11 @@ struct IncomingCallView: View {
                     Text("Klingeln für diesen Anruf beendet")
                         .font(.caption)
                         .foregroundStyle(.orange)
+                }
+                if let error {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
                 }
             }
 
